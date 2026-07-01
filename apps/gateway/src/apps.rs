@@ -238,6 +238,18 @@ static LINKEDIN_REFRESH: RefreshConfig = RefreshConfig {
     client_auth: ClientCredentialMethod::Body,
 };
 
+/// Refresh config for eBay OAuth (Sell APIs). Access tokens live ~2h; the
+/// refresh token ~18 months. The token endpoint authenticates the app with
+/// HTTP Basic auth (client ID:secret) and takes a form-encoded body — same
+/// shape as Supabase.
+static EBAY_REFRESH: RefreshConfig = RefreshConfig {
+    token_url: "https://api.ebay.com/identity/v1/oauth2/token",
+    client_id_env: "EBAY_CLIENT_ID",
+    client_secret_env: "EBAY_CLIENT_SECRET",
+    body_format: TokenBodyFormat::Form,
+    client_auth: ClientCredentialMethod::BasicAuth,
+};
+
 // ── Provider registry ──────────────────────────────────────────────────
 
 static APP_PROVIDERS: &[AppProvider] = &[
@@ -1100,6 +1112,38 @@ static APP_PROVIDERS: &[AppProvider] = &[
             credential_host_field: Some("subdomain"),
         }],
         refresh: None,
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
+    AppProvider {
+        provider: "ebay",
+        display_name: "eBay",
+        // Sell/Buy/Commerce REST APIs live on `api.ebay.com`; the Identity API
+        // is on `apiz.ebay.com`. Both take `Authorization: Bearer <user token>`.
+        // The token endpoint (`api.ebay.com/identity/v1/oauth2/token`) is only
+        // ever called by the gateway's own refresh (server-side, not proxied),
+        // so a broad host rule here does not clash with it.
+        host_rules: &[
+            HostRule {
+                pattern: HostPattern::Exact("api.ebay.com"),
+                path_prefix: None,
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+            HostRule {
+                pattern: HostPattern::Exact("apiz.ebay.com"),
+                path_prefix: None,
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+        ],
+        refresh: Some(&EBAY_REFRESH),
         metadata_headers: &[],
         credential_headers: &[],
         credential_params: &[],

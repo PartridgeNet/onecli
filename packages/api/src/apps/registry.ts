@@ -32,6 +32,7 @@ import { youtube } from "./youtube";
 import { cloudflare } from "./cloudflare";
 import { flyio } from "./flyio";
 import { dropbox } from "./dropbox";
+import { ebay } from "./ebay";
 import { supabase } from "./supabase";
 import { aws } from "./aws";
 import { linkedin } from "./linkedin";
@@ -79,6 +80,7 @@ const staticApps: AppDefinition[] = [
   trello,
   vercel,
   jfrogArtifactory,
+  ebay,
 ];
 
 const CLOUD_HIDDEN_APPS = new Set(["jfrog-artifactory"]);
