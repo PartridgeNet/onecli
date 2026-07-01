@@ -4,7 +4,8 @@ export type AppCategory =
   | "development"
   | "project-management"
   | "cloud-data"
-  | "communication";
+  | "communication"
+  | "commerce";
 
 export const CATEGORY_LABELS: { id: AppCategory | "all"; label: string }[] = [
   { id: "all", label: "All" },
@@ -14,6 +15,7 @@ export const CATEGORY_LABELS: { id: AppCategory | "all"; label: string }[] = [
   { id: "project-management", label: "Project Management" },
   { id: "cloud-data", label: "Cloud & Data" },
   { id: "communication", label: "Communication" },
+  { id: "commerce", label: "Commerce" },
 ];
 
 export const APP_CATEGORIES: Record<string, AppCategory> = {
@@ -75,4 +77,7 @@ export const APP_CATEGORIES: Record<string, AppCategory> = {
   hubspot: "communication",
   affinity: "communication",
   granola: "communication",
+
+  // Commerce
+  ebay: "commerce",
 };
