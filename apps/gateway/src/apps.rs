@@ -18,6 +18,16 @@ pub(crate) enum AuthStrategy {
     Bearer,
     /// `Authorization: Basic base64("x-access-token:{token}")`
     BasicXAccessToken,
+    /// `Authorization: Bearer {token}` **and** `X-EBAY-API-IAF-TOKEN: {token}`.
+    ///
+    /// eBay serves two auth-incompatible API families on the same host
+    /// (`api.ebay.com`): the modern Sell/Buy/Commerce REST APIs read the OAuth
+    /// user token from `Authorization: Bearer`, while the legacy Trading API
+    /// (`/ws/api.dll`) ignores `Authorization` and reads the same OAuth token
+    /// from the proprietary `X-EBAY-API-IAF-TOKEN` header. The catch-all host
+    /// rule matches both path families, so it injects both headers; each API
+    /// reads the one it recognises and ignores the other.
+    EbayBearerAndIafToken,
     /// No `Authorization` header — auth injected via `credential_headers` only.
     None,
 }
@@ -236,6 +246,18 @@ static LINKEDIN_REFRESH: RefreshConfig = RefreshConfig {
     client_secret_env: "LINKEDIN_CLIENT_SECRET",
     body_format: TokenBodyFormat::Form,
     client_auth: ClientCredentialMethod::Body,
+};
+
+/// Refresh config for eBay OAuth (Sell APIs). Access tokens live ~2h; the
+/// refresh token ~18 months. The token endpoint authenticates the app with
+/// HTTP Basic auth (client ID:secret) and takes a form-encoded body — same
+/// shape as Supabase.
+static EBAY_REFRESH: RefreshConfig = RefreshConfig {
+    token_url: "https://api.ebay.com/identity/v1/oauth2/token",
+    client_id_env: "EBAY_CLIENT_ID",
+    client_secret_env: "EBAY_CLIENT_SECRET",
+    body_format: TokenBodyFormat::Form,
+    client_auth: ClientCredentialMethod::BasicAuth,
 };
 
 // ── Provider registry ──────────────────────────────────────────────────
@@ -1107,6 +1129,44 @@ static APP_PROVIDERS: &[AppProvider] = &[
         finalizer: None,
         body_transform: None,
     },
+    AppProvider {
+        provider: "ebay",
+        display_name: "eBay",
+        // Sell/Buy/Commerce REST APIs and the legacy Trading API
+        // (`/ws/api.dll`) both live on `api.ebay.com`; the Identity API is on
+        // `apiz.ebay.com`. The REST/Identity APIs read the OAuth user token
+        // from `Authorization: Bearer`, but the Trading API reads it from
+        // `X-EBAY-API-IAF-TOKEN` instead. `api.ebay.com` therefore uses
+        // `EbayBearerAndIafToken`, which injects both headers so REST and
+        // Trading calls each find the one they recognise. `apiz.ebay.com`
+        // (Identity only) stays Bearer-only. The token endpoint
+        // (`api.ebay.com/identity/v1/oauth2/token`) is only ever called by the
+        // gateway's own refresh (server-side, not proxied), so a broad host
+        // rule here does not clash with it.
+        host_rules: &[
+            HostRule {
+                pattern: HostPattern::Exact("api.ebay.com"),
+                path_prefix: None,
+                strategy: AuthStrategy::EbayBearerAndIafToken,
+                intercept: false,
+                credential_host_field: None,
+            },
+            HostRule {
+                pattern: HostPattern::Exact("apiz.ebay.com"),
+                path_prefix: None,
+                strategy: AuthStrategy::Bearer,
+                intercept: false,
+                credential_host_field: None,
+            },
+        ],
+        refresh: Some(&EBAY_REFRESH),
+        metadata_headers: &[],
+        credential_headers: &[],
+        credential_params: &[],
+        host_rewrite: None,
+        finalizer: None,
+        body_transform: None,
+    },
 ];
 
 // ── Public API ─────────────────────────────────────────────────────────
@@ -1260,6 +1320,16 @@ pub(crate) fn build_app_injections(provider: &str, hostname: &str, token: &str) 
                 value: format!("Basic {encoded}"),
             }]
         }
+        AuthStrategy::EbayBearerAndIafToken => vec![
+            Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: format!("Bearer {token}"),
+            },
+            Injection::SetHeader {
+                name: "x-ebay-api-iaf-token".to_string(),
+                value: token.to_string(),
+            },
+        ],
         AuthStrategy::None => vec![],
     }
 }
@@ -1297,6 +1367,16 @@ pub(crate) fn build_app_injection_rules(
                         value: format!("Basic {encoded}"),
                     }]
                 }
+                AuthStrategy::EbayBearerAndIafToken => vec![
+                    Injection::SetHeader {
+                        name: "authorization".to_string(),
+                        value: format!("Bearer {token}"),
+                    },
+                    Injection::SetHeader {
+                        name: "x-ebay-api-iaf-token".to_string(),
+                        value: token.to_string(),
+                    },
+                ],
                 AuthStrategy::None => vec![],
             };
             (pattern, injections)
@@ -3050,5 +3130,90 @@ mod tests {
     #[test]
     fn normalize_host_empty() {
         assert_eq!(normalize_host(""), "");
+    }
+
+    // ── eBay ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn ebay_api_host_injects_bearer_and_iaf_token() {
+        // `api.ebay.com` carries both the REST APIs (Bearer) and the legacy
+        // Trading API (`X-EBAY-API-IAF-TOKEN`), so the single catch-all rule
+        // must inject both headers with the same OAuth token.
+        let rules = build_app_injection_rules("ebay", "api.ebay.com", "v^1.1#tok");
+        assert_eq!(rules.len(), 1, "expected one catch-all rule for api.ebay.com");
+        let (pattern, injections) = &rules[0];
+        assert_eq!(pattern, "*");
+        assert_eq!(
+            injections,
+            &vec![
+                Injection::SetHeader {
+                    name: "authorization".to_string(),
+                    value: "Bearer v^1.1#tok".to_string(),
+                },
+                Injection::SetHeader {
+                    name: "x-ebay-api-iaf-token".to_string(),
+                    value: "v^1.1#tok".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ebay_trading_api_path_receives_iaf_token() {
+        // The catch-all `*` pattern must cover the Trading API endpoint so the
+        // IAF token header actually lands on `/ws/api.dll` requests.
+        let rules = build_app_injection_rules("ebay", "api.ebay.com", "tok123");
+        let mut headers = hyper::HeaderMap::new();
+        let mut path = "/ws/api.dll".to_string();
+        let injection_rules: Vec<crate::inject::InjectionRule> = rules
+            .into_iter()
+            .map(|(path_pattern, injections)| crate::inject::InjectionRule {
+                path_pattern,
+                injections,
+            })
+            .collect();
+        let count = crate::inject::apply_injections(&mut headers, &mut path, &injection_rules);
+        assert_eq!(count, 2);
+        assert_eq!(headers.get("x-ebay-api-iaf-token").unwrap(), "tok123");
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer tok123");
+    }
+
+    #[test]
+    fn ebay_identity_host_stays_bearer_only() {
+        // The Identity API on `apiz.ebay.com` is a plain Bearer REST API; it
+        // must NOT receive the Trading-only IAF header.
+        let rules = build_app_injection_rules("ebay", "apiz.ebay.com", "tok123");
+        assert_eq!(rules.len(), 1);
+        let (pattern, injections) = &rules[0];
+        assert_eq!(pattern, "*");
+        assert_eq!(
+            injections,
+            &vec![Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Bearer tok123".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn ebay_host_and_path_resolution_unchanged() {
+        // Adding the dual-header strategy must not turn `api.ebay.com` into a
+        // path-scoped ("shared") host: both REST and Trading paths must still
+        // resolve to the eBay provider for telemetry and not-connected hints.
+        assert!(providers_for_host("api.ebay.com").contains(&"ebay"));
+        assert!(!host_has_path_scoped_providers("api.ebay.com"));
+        assert_eq!(
+            provider_for_host_and_path("api.ebay.com", "/sell/inventory/v1/inventory_item"),
+            Some(("ebay", "eBay"))
+        );
+        assert_eq!(
+            provider_for_host_and_path("api.ebay.com", "/ws/api.dll"),
+            Some(("ebay", "eBay"))
+        );
+    }
+
+    #[test]
+    fn ebay_needs_access_token() {
+        assert!(needs_access_token("ebay"));
     }
 }
